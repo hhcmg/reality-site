@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Local HTTPS target for a REALITY inbound managed separately by 3x-ui.
-# Requires common.sh and the APP_DIR, DATA_DIR, DOMAIN, PORT globals.
+# Requires common.sh and the SOURCE_DIR, DATA_DIR, DOMAIN, PORT globals.
 
 rs_web_validate_context() {
     [[ ${DOMAIN:-} =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "网站域名无效。"
@@ -146,7 +146,7 @@ rs_web_set_page() {
 
 rs_web_install() {
     rs_web_validate_context
-    local path source=${STATIC_SOURCE:-${APP_DIR:?}/assets/index.html}
+    local path source=${STATIC_SOURCE:-${SOURCE_DIR:?}/assets/index.html}
     local unit=${RS_UNIT_DIR:-/etc/systemd/system}/${SERVICE_NAME:-reality-site.service}
     local unit_stage
     # The main program owns DATA_DIR and coordinates repeat installs/rollback.

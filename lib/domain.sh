@@ -105,6 +105,7 @@ rs_domain_set() {
         return 0
     fi
     case "$CERT_MODE" in
+        panel) [[ $# == 1 ]] || die '跟随面板证书时只需提供新域名。' ;;
         cloudflare) [[ $# == 1 ]] || die 'Cloudflare 模式更换域名会自动申请证书，不接受证书文件参数。' ;;
         manual) [[ $# == 3 ]] || die '手动证书模式需要：set-domain 新域名 FULLCHAIN KEY。' ;;
         *) die '不支持的证书模式。' ;;

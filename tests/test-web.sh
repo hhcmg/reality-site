@@ -7,7 +7,7 @@ MODULE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../lib" && pwd)
 TEST_ROOT=$(mktemp -d /tmp/reality-site-web-test.XXXXXX)
 NGINX_BIN=${TEST_NGINX_BIN:-/usr/sbin/nginx}
 DATA_DIR=$TEST_ROOT/data
-APP_DIR=$TEST_ROOT/app
+SOURCE_DIR=$TEST_ROOT/app
 STATE_FILE=$DATA_DIR/state.json
 RS_UNIT_DIR=$TEST_ROOT/units
 DOMAIN=site.example.test
@@ -61,10 +61,10 @@ expect_fail() {
     pass "$name"
 }
 
-mkdir -p "$APP_DIR/assets" "$DATA_DIR/www" "$DATA_DIR/nginx/client_temp" "$DATA_DIR/backups" "$DATA_DIR/certs/live" "$TMP_DIR" "$RS_UNIT_DIR"
+mkdir -p "$SOURCE_DIR/assets" "$DATA_DIR/www" "$DATA_DIR/nginx/client_temp" "$DATA_DIR/backups" "$DATA_DIR/certs/live" "$TMP_DIR" "$RS_UNIT_DIR"
 chmod 755 "$TEST_ROOT" "$DATA_DIR" "$DATA_DIR/www" "$DATA_DIR/nginx"
 chmod 700 "$DATA_DIR/certs" "$DATA_DIR/certs/live" "$DATA_DIR/backups" "$TMP_DIR"
-printf '<!doctype html><html><body>Initial site</body></html>\n' >"$APP_DIR/assets/index.html"
+printf '<!doctype html><html><body>Initial site</body></html>\n' >"$SOURCE_DIR/assets/index.html"
 printf '%s\n' reality-site-v1 >"$DATA_DIR/.managed-by"
 printf '# Managed by reality-site\n' >"$RS_UNIT_DIR/$SERVICE_NAME"
 rs_write_state ready
@@ -89,15 +89,15 @@ PORT=443
 expect_fail 'reject public HTTPS port as internal port' rs_web_render "$TEST_ROOT/bad.conf"
 PORT=$original_port
 
-rs_web_set_page "$APP_DIR/assets/index.html"
-cmp "$APP_DIR/assets/index.html" "$DATA_DIR/www/index.html"
+rs_web_set_page "$SOURCE_DIR/assets/index.html"
+cmp "$SOURCE_DIR/assets/index.html" "$DATA_DIR/www/index.html"
 [[ $(stat -c %a "$DATA_DIR/www/index.html") == 644 ]]
 pass 'install HTML with worker-readable permissions'
 printf '<html><body>Replacement site</body></html>\n' >"$TEST_ROOT/next.html"
 rs_web_set_page "$TEST_ROOT/next.html"
 cmp "$TEST_ROOT/next.html" "$DATA_DIR/www/index.html"
 backup=$(find "$DATA_DIR/backups" -type f -name '*.html' -print -quit)
-cmp "$APP_DIR/assets/index.html" "$backup"
+cmp "$SOURCE_DIR/assets/index.html" "$backup"
 [[ $(stat -c %a "$backup") == 600 ]]
 pass 'replace HTML atomically and back up old content'
 ln -s "$TEST_ROOT/next.html" "$TEST_ROOT/link.html"

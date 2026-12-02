@@ -145,6 +145,126 @@ ok 'unchanged renewed certificate does not accumulate generations or reload'
 rs_cert_run_acme() { return 1; }
 reject 'ACME renewal failure preserves selected certificate' rs_cert_renew
 [[ $(readlink "$DATA_DIR/certs/live") == "$before" ]]
+
+CERT_MODE=panel
+panel_dir="$TEST_ROOT/panel certs"
+panel_db="$TEST_ROOT/x-ui.db"
+mkdir -m 0700 "$panel_dir"
+ln -s ../chain2.pem "$panel_dir/live.pem"
+ln -s ../site.key "$panel_dir/live.key"
+python3 - "$panel_db" "$panel_dir" <<'PY'
+import sqlite3
+import sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, key TEXT, value TEXT)")
+    db.executemany("INSERT INTO settings (key, value) VALUES (?, ?)", [
+        ("webCertFile", sys.argv[2] + "/live.pem"),
+        ("webKeyFile", sys.argv[2] + "/live.key"),
+        ("unrelated", "/does/not/exist")
+    ])
+PY
+db_hash=$(sha256sum "$panel_db")
+rs_panel_cert_detect "$panel_db"
+[[ $PANEL_CHAIN == "$panel_dir/live.pem" && $PANEL_KEY == "$panel_dir/live.key" ]]
+[[ $(sha256sum "$panel_db") == "$db_hash" ]]
+ok 'read-only panel detection selects configured TLS paths and preserves symlink names'
+ln -sfn "$DATA_DIR/certs/live/fullchain.pem" "$PANEL_CHAIN"
+reject 'panel linked to site-managed certificate cannot become its own renewal source' rs_panel_cert_detect "$panel_db"
+ln -sfn "$ACME_HOME/${DOMAIN}_ecc/fullchain.cer" "$PANEL_CHAIN"
+reject 'legacy site ACME material cannot become its own renewal source' rs_cert_renew
+ln -sfn ../chain2.pem "$PANEL_CHAIN"
+rs_cert_setup
+cmp "$DATA_DIR/certs/live/fullchain.pem" "$TEST_ROOT/chain2.pem"
+panel_first=$(readlink "$DATA_DIR/certs/live")
+count_generations() { find "$CERT_DIR" -maxdepth 1 -type d -name 'generation.*' | wc -l; }
+generations=$(count_generations)
+reloads=$(wc -l <"$TEST_ROOT/reloads")
+rs_cert_renew
+[[ $(count_generations) == "$generations" && $(wc -l <"$TEST_ROOT/reloads") == "$reloads" ]]
+ok 'unchanged panel source does not accumulate certificate generations or reload'
+ln -sfn ../expired-chain.pem "$PANEL_CHAIN"
+reject 'expired panel source fails discovery' rs_panel_cert_detect "$panel_db"
+reject 'expired panel source preserves deployed certificate' rs_cert_renew
+ln -sfn ../chain1.pem "$PANEL_CHAIN"
+ln -sfn ../root.key "$PANEL_KEY"
+reject 'mismatched panel key preserves deployed certificate' rs_cert_renew
+ln -sfn ../site.key "$PANEL_KEY"
+chmod 0777 "$panel_dir"
+reject 'writable directory containing panel symlink rejected' rs_cert_renew
+chmod 0700 "$panel_dir"
+touch "$TEST_ROOT/reload-fail-once"
+reject 'panel refresh rolls back on reload error' rs_cert_renew
+[[ $(readlink "$DATA_DIR/certs/live") == "$panel_first" && $(count_generations) == "$generations" ]]
+rs_cert_renew
+cmp "$DATA_DIR/certs/live/fullchain.pem" "$TEST_ROOT/chain1.pem"
+ok 'next panel refresh retries failed rotation without issuing a certificate'
+ln -sfn ../chain2.pem "$PANEL_CHAIN"
+reloads=$(wc -l <"$TEST_ROOT/reloads")
+if (
+    eval "$(declare -f rs_cert_switch_link | sed '1s/rs_cert_switch_link/fixture_switch_link/')"
+    rs_cert_switch_link() { fixture_switch_link "$@" || exit 1; exit 72; }
+    rs_cert_renew
+); then die 'expected interruption after certificate link swap'; fi
+cmp "$DATA_DIR/certs/live/fullchain.pem" "$TEST_ROOT/chain2.pem"
+generations=$(count_generations)
+[[ -f "$CERT_DIR/.reload-pending" && $(wc -l <"$TEST_ROOT/reloads") == "$reloads" ]]
+touch "$TEST_ROOT/reload-fail-once"
+reject 'interrupted update retains its reload marker after a failed recovery' rs_cert_renew
+[[ -f "$CERT_DIR/.reload-pending" && $(count_generations) == "$generations" ]]
+rs_cert_renew
+rs_cert_renew
+[[ ! -e "$CERT_DIR/.reload-pending" && $(count_generations) == "$generations" ]]
+[[ $(wc -l <"$TEST_ROOT/reloads") == "$((reloads + 2))" ]]
+ok 'identical panel certificate reloads after interruption and subsequent sync skips reload'
+rm "$TEST_ROOT/service-active"
+ln -sfn ../chain1.pem "$PANEL_CHAIN"
+reloads=$(wc -l <"$TEST_ROOT/reloads")
+rs_cert_renew
+[[ -f "$CERT_DIR/.reload-pending" && $(wc -l <"$TEST_ROOT/reloads") == "$reloads" ]]
+touch "$TEST_ROOT/service-active"
+rs_cert_renew
+[[ ! -e "$CERT_DIR/.reload-pending" && $(wc -l <"$TEST_ROOT/reloads") == "$((reloads + 1))" ]]
+ok 'pending reload is retained while service is inactive and completed when active'
+openssl x509 -req -in "$TEST_ROOT/site.csr" -CA "$TEST_ROOT/intermediate.pem" \
+    -CAkey "$TEST_ROOT/intermediate.key" -set_serial 29 -days 3 -out "$TEST_ROOT/cn-leaf.pem" >/dev/null 2>&1
+cat "$TEST_ROOT/cn-leaf.pem" "$TEST_ROOT/intermediate.pem" >"$TEST_ROOT/cn-chain.pem"
+ln -sfn ../cn-chain.pem "$PANEL_CHAIN"
+reject 'panel certificate with matching CN but no DNS SAN rejected during discovery' rs_panel_cert_detect "$panel_db"
+reject 'panel refresh rejects matching CN without DNS SAN' rs_cert_renew
+printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'extendedKeyUsage=serverAuth' \
+    'subjectAltName=DNS:*.wild.example.test,DNS:other.example.test' >"$TEST_ROOT/panel.ext"
+openssl x509 -req -in "$TEST_ROOT/site.csr" -CA "$TEST_ROOT/intermediate.pem" \
+    -CAkey "$TEST_ROOT/intermediate.key" -set_serial 30 -days 3 -extfile "$TEST_ROOT/panel.ext" \
+    -out "$TEST_ROOT/panel-leaf.pem" >/dev/null 2>&1
+cat "$TEST_ROOT/panel-leaf.pem" "$TEST_ROOT/intermediate.pem" >"$TEST_ROOT/panel-chain.pem"
+ln -sfn ../panel-chain.pem "$PANEL_CHAIN"
+for DOMAIN in a.wild.example.test other.example.test; do rs_panel_cert_detect "$panel_db"; done
+for DOMAIN in wild.example.test deep.a.wild.example.test site.example.test; do
+    reject 'wildcard depth, apex and CN outside SAN rejected' rs_panel_cert_detect "$panel_db"
+done
+DOMAIN=a.wild.example.test
+rs_cert_prepare_domain "$TMP_DIR/domain.crt" "$TMP_DIR/domain.key"
+cmp "$TMP_DIR/domain.crt" "$TEST_ROOT/panel-chain.pem"
+DOMAIN=uncovered.example.test
+reject 'uncovered domain rejected before publishing panel certificate' rs_cert_prepare_domain "$TMP_DIR/domain.crt" "$TMP_DIR/domain.key"
+DOMAIN=site.example.test
+reject 'missing panel database never created' rs_panel_cert_detect "$TEST_ROOT/missing.db"
+[[ ! -e "$TEST_ROOT/missing.db" ]]
+ok 'panel SAN domain switches reuse source without issuance'
+(
+    STATE_FILE="$DATA_DIR/state.json" VERSION=fixture PORT=8443 ACME_EMAIL=''
+    printf '%s\n' reality-site-v1 >"$DATA_DIR/.managed-by"
+    rs_write_state ready
+    PANEL_CHAIN='' PANEL_KEY='' CERT_MODE=''
+    rs_load_state
+    [[ $PANEL_CHAIN == "$panel_dir/live.pem" && $PANEL_KEY == "$panel_dir/live.key" && $CERT_MODE == panel ]]
+    CERT_MODE=manual
+    rs_write_state ready
+    jq -e 'has("panel_chain") == false and has("panel_key") == false' "$STATE_FILE" >/dev/null
+)
+ok 'panel source paths survive reload and are removed when changing mode'
+CERT_MODE=cloudflare
+
 rs_cert_render_dns_hook "$TEST_ROOT/dns_realitysite.sh"
 sh -n "$TEST_ROOT/dns_realitysite.sh"
 grep -Fq "$ACME_HOME/cloudflare.credentials" "$TEST_ROOT/dns_realitysite.sh"

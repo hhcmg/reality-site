@@ -14,6 +14,7 @@ if command -v shellcheck >/dev/null; then
 else
     printf 'SKIP ShellCheck: not installed.\n'
 fi
+bash "$ROOT/tests/test-launcher.sh"
 bash "$ROOT/tests/test-system.sh"
 bash "$ROOT/tests/test-cloudflare.sh"
 bash "$ROOT/tests/test-cert.sh"

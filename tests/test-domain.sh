@@ -5,13 +5,10 @@ PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 (( EUID == 0 )) || { printf 'Run these ownership tests as root.\n' >&2; exit 1; }
 if [[ -n ${TEST_JQ_BIN:-} ]]; then jq() { "$TEST_JQ_BIN" "$@"; }; fi
 command -v jq >/dev/null || { printf 'jq is required.\n' >&2; exit 1; }
-# shellcheck source=../reality-site.sh
-source "$PROJECT_DIR/reality-site.sh"
+# shellcheck source=../lib/manager.sh
+source "$PROJECT_DIR/lib/manager.sh"
 
 TEST_ROOT=$(mktemp -d /tmp/reality-site-domain-test.XXXXXX)
-# Used by rs_prepare_directories in the sourced production module.
-# shellcheck disable=SC2034
-APP_DIR=$TEST_ROOT/app
 DATA_DIR=$TEST_ROOT/data
 STATE_FILE=$DATA_DIR/state.json
 RS_UNIT_DIR=$TEST_ROOT/units

@@ -108,7 +108,6 @@ rs_managed_dir() {
 }
 
 rs_prepare_directories() {
-    rs_managed_dir "$APP_DIR"
     rs_managed_dir "$DATA_DIR"
 }
 
@@ -116,12 +115,22 @@ rs_write_state() {
     local status=$1 next
     [[ "$status" == ready || "$status" == installing ]] || die '无效安装状态。'
     rs_valid_web_settings || die '网站模式或跳转地址无效。'
+    case "$CERT_MODE" in
+        panel)
+            [[ ${PANEL_CHAIN:-} == /* && ${PANEL_KEY:-} == /* && $PANEL_CHAIN != "$PANEL_KEY" &&
+                ! $PANEL_CHAIN =~ [[:cntrl:]] && ! $PANEL_KEY =~ [[:cntrl:]] ]] || die '面板证书来源路径无效。'
+            ;;
+        cloudflare|manual) ;;
+        *) die '无效证书模式。' ;;
+    esac
     if [[ -e "$STATE_FILE" || -L "$STATE_FILE" ]]; then rs_secure_file "$STATE_FILE"; fi
     next=$(mktemp "$DATA_DIR/.state.XXXXXX") || return 1
     if ! jq -n --arg domain "$DOMAIN" --argjson port "$PORT" --arg mode "$CERT_MODE" \
         --arg email "$ACME_EMAIL" --arg status "$status" --arg version "$VERSION" \
         --arg web_mode "${WEB_MODE:-static}" --arg redirect_url "${REDIRECT_URL:-}" \
-        '{schema:2,domain:$domain,port:$port,cert_mode:$mode,acme_email:$email,status:$status,version:$version,web_mode:$web_mode,redirect_url:$redirect_url}' > "$next" \
+        --arg panel_chain "${PANEL_CHAIN:-}" --arg panel_key "${PANEL_KEY:-}" \
+        '{schema:2,domain:$domain,port:$port,cert_mode:$mode,acme_email:$email,status:$status,version:$version,web_mode:$web_mode,redirect_url:$redirect_url}
+         + (if $mode == "panel" then {panel_chain:$panel_chain,panel_key:$panel_key} else {} end)' > "$next" \
         || ! chmod 600 "$next" || ! mv -f -- "$next" "$STATE_FILE"; then
         rm -f -- "$next"
         return 1
@@ -129,20 +138,26 @@ rs_write_state() {
 }
 
 rs_load_state() {
-    command -v jq >/dev/null || die '缺少 jq；请先执行 install。'
+    command -v jq >/dev/null || die '缺少 jq，请从菜单选择“部署网站”。'
+    [[ -e "$STATE_FILE" ]] || die '尚未部署，请从菜单选择“部署网站”。'
     rs_secure_dir "$DATA_DIR"
     rs_secure_file "$DATA_DIR/.managed-by"
     [[ $(cat "$DATA_DIR/.managed-by") == reality-site-v1 ]] || die '数据目录归属不匹配。'
-    [[ -e "$STATE_FILE" ]] || die '尚未安装，请先执行 install。'
     rs_secure_file "$STATE_FILE"
-    jq -e '(.schema == 1 or .schema == 2) and (.domain|type=="string") and (.port|type=="number") and (.acme_email|type=="string") and (.cert_mode=="cloudflare" or .cert_mode=="manual") and (.status=="ready" or .status=="installing") and (if .schema == 2 then ((.web_mode=="static" or .web_mode=="redirect") and (.redirect_url|type=="string")) else true end)' "$STATE_FILE" >/dev/null || die '状态文件无效，拒绝加载。'
+    jq -e 'def source_path: type=="string" and startswith("/") and (explode|all(. >= 32 and . != 127));
+        (.schema == 1 or .schema == 2) and (.domain|type=="string") and (.port|type=="number") and (.acme_email|type=="string")
+        and (.cert_mode=="cloudflare" or .cert_mode=="manual" or (.cert_mode=="panel" and .schema==2
+            and (.panel_chain|source_path) and (.panel_key|source_path) and .panel_chain != .panel_key))
+        and (.status=="ready" or .status=="installing") and (if .schema == 2 then ((.web_mode=="static" or .web_mode=="redirect") and (.redirect_url|type=="string")) else true end)' "$STATE_FILE" >/dev/null || die '状态文件无效，拒绝加载。'
     DOMAIN=$(jq -r .domain "$STATE_FILE")
     PORT=$(jq -r .port "$STATE_FILE")
     CERT_MODE=$(jq -r .cert_mode "$STATE_FILE")
+    PANEL_CHAIN=$(jq -r 'if .cert_mode == "panel" then .panel_chain else "" end' "$STATE_FILE")
+    PANEL_KEY=$(jq -r 'if .cert_mode == "panel" then .panel_key else "" end' "$STATE_FILE")
     ACME_EMAIL=$(jq -r .acme_email "$STATE_FILE")
     WEB_MODE=$(jq -r 'if .schema == 1 then "static" else .web_mode end' "$STATE_FILE")
     REDIRECT_URL=$(jq -r 'if .schema == 1 then "" else .redirect_url end' "$STATE_FILE")
     if ! rs_valid_domain "$DOMAIN" || ! rs_valid_port "$PORT"; then die '状态文件中的域名/端口不合法。'; fi
-    [[ "$CERT_MODE" == manual ]] || rs_valid_email "$ACME_EMAIL" || die '状态文件中的邮箱不合法。'
+    [[ "$CERT_MODE" != cloudflare ]] || rs_valid_email "$ACME_EMAIL" || die '状态文件中的邮箱不合法。'
     rs_valid_web_settings || die '状态文件中的网站模式或跳转地址不合法。'
 }

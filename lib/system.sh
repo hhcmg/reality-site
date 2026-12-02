@@ -54,7 +54,7 @@ rs_restore_policy() {
 }
 
 rs_install_dependencies() {
-    local -a packages=() pairs=(curl:curl openssl:openssl jq:jq dig:dnsutils tar:tar gzip:gzip ss:iproute2 flock:util-linux)
+    local -a packages=() pairs=(curl:curl openssl:openssl jq:jq python3:python3 dig:dnsutils tar:tar gzip:gzip ss:iproute2 flock:util-linux)
     local pair tool package
     for pair in "${pairs[@]}"; do
         tool=${pair%%:*}; package=${pair#*:}
@@ -86,67 +86,118 @@ rs_install_dependencies() {
     id www-data >/dev/null 2>&1 || die '缺少 www-data 用户；请使用发行版提供的 Nginx 包。'
 }
 
-rs_install_program() {
-    local file directory stage mode
-    local -a files=(lib/common.sh lib/system.sh lib/cert.sh lib/web.sh lib/domain.sh assets/index.html README.md reality-site.sh)
-    if [[ "$SOURCE_DIR" == "$APP_DIR" ]]; then return; fi
-    # Validate the complete bundle before replacing any installed program file.
-    for file in "${files[@]}"; do
-        [[ -f "$SOURCE_DIR/$file" && ! -L "$SOURCE_DIR/$file" ]] || die "安装包缺少普通文件：$file"
-        if [[ -e "$APP_DIR/$file" || -L "$APP_DIR/$file" ]]; then rs_secure_file "$APP_DIR/$file"; fi
+rs_install_cert_worker() {
+    local worker="$DATA_DIR/cert-worker.sh" stage module
+    rs_assert_owned_output "$worker"
+    for module in common cert cert-worker; do
+        [[ -f "$SOURCE_DIR/lib/$module.sh" && ! -L "$SOURCE_DIR/lib/$module.sh" ]] || die "证书维护模块缺失：$module"
     done
-    for directory in lib assets; do
-        if [[ -e "$APP_DIR/$directory" || -L "$APP_DIR/$directory" ]]; then rs_secure_dir "$APP_DIR/$directory"; fi
-        install -d -m 755 "$APP_DIR/$directory"
-    done
-    for file in "${files[@]}"; do
-        mode=644
-        [[ "$file" != reality-site.sh ]] || mode=755
-        stage=$(mktemp "$APP_DIR/$file.tmp.XXXXXX") || return 1
-        if ! install -m "$mode" -- "$SOURCE_DIR/$file" "$stage" || ! mv -f -- "$stage" "$APP_DIR/$file"; then
-            rm -f -- "$stage"
-            return 1
-        fi
-    done
+    # Publish one complete snapshot, so even an interrupted upgrade cannot mix
+    # the worker with incompatible libraries. systemd invokes /bin/bash directly.
+    stage=$(mktemp "$DATA_DIR/.cert-worker.XXXXXXXX") || return 1
+    if ! { printf '%s\n' '# Managed by reality-site' &&
+        cat -- "$SOURCE_DIR/lib/common.sh" "$SOURCE_DIR/lib/cert.sh" "$SOURCE_DIR/lib/cert-worker.sh"; } > "$stage" ||
+        ! /bin/bash -n "$stage" || ! chmod 700 "$stage" || ! mv -Tf -- "$stage" "$worker"; then
+        rm -f -- "$stage"
+        return 1
+    fi
+}
+
+rs_write_cert_unit() {
+    local target=$1 stage
+    stage=$(mktemp "${target}.XXXXXXXX") || return 1
+    if ! cat > "$stage" || ! chmod 644 "$stage" || ! mv -Tf -- "$stage" "$target"; then
+        rm -f -- "$stage"
+        return 1
+    fi
 }
 
 rs_configure_timer() {
     local unit="$RS_UNIT_DIR/reality-site-renew.service" timer="$RS_UNIT_DIR/reality-site-renew.timer"
-    rs_assert_owned_output "$unit"
-    rs_assert_owned_output "$timer"
-    if [[ "$CERT_MODE" != cloudflare ]]; then
-        if [[ -f "$timer" ]]; then systemctl disable --now reality-site-renew.timer; fi
-        return
+    local watch="$RS_UNIT_DIR/reality-site-renew.path" worker="$DATA_DIR/cert-worker.sh" file fragment
+    local schedule='*-*-* 04:00:00' jitter=1h watch_files=0
+    for file in "$unit" "$timer" "$watch"; do
+        rs_assert_owned_output "$file"
+        # A same-named vendor, generated or transient unit must not be shadowed.
+        fragment=$(systemctl show --property=FragmentPath --value "${file##*/}") || return 1
+        [[ -z $fragment || $fragment == "$file" ]] || die "发现同名的其他 systemd 单元：$fragment"
+    done
+    rs_assert_owned_output "$worker"
+    case "$CERT_MODE" in
+        manual)
+            for file in "$watch" "$timer"; do
+                if [[ -f $file ]]; then systemctl disable --now "${file##*/}" || return 1; fi
+            done
+            if [[ -f $unit || -f $timer || -f $watch || -f $worker ]]; then
+                rm -f -- "$unit" "$timer" "$watch" "$worker" || return 1
+                systemctl daemon-reload || return 1
+            fi
+            return 0 ;;
+        panel)
+            schedule=hourly
+            jitter=3min
+            # Use the timer alone when a filename needs systemd quoting or
+            # specifier expansion. Never interpolate unvalidated path values.
+            if [[ $PANEL_CHAIN =~ ^/[A-Za-z0-9_./-]+$ && $PANEL_KEY =~ ^/[A-Za-z0-9_./-]+$ ]]; then
+                watch_files=1
+            fi ;;
+        cloudflare) ;;
+        *) die '证书模式无效。' ;;
+    esac
+    [[ $worker =~ ^/[A-Za-z0-9_./-]+$ ]] || die '证书维护程序路径无效。'
+    rs_install_cert_worker || return 1
+    if (( ! watch_files )) && [[ -f $watch ]]; then
+        systemctl disable --now reality-site-renew.path || return 1
+        rm -f -- "$watch" || return 1
     fi
-    cat > "$unit" <<EOF
+    rs_write_cert_unit "$unit" <<EOF || return 1
 # Managed by reality-site
 [Unit]
-Description=Renew the REALITY local website certificate
+Description=Maintain the REALITY local website certificate
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 UMask=0077
-ExecStart=/bin/bash $APP_DIR/reality-site.sh renew
+ExecStart=/bin/bash $worker
 TimeoutStartSec=30min
 EOF
-    cat > "$timer" <<'EOF'
+    rs_write_cert_unit "$timer" <<EOF || return 1
 # Managed by reality-site
 [Unit]
-Description=Daily certificate check for the REALITY local website
+Description=Periodic certificate check for the REALITY local website
 
 [Timer]
-OnCalendar=*-*-* 04:00:00
-RandomizedDelaySec=1h
+OnCalendar=$schedule
+RandomizedDelaySec=$jitter
 Persistent=true
 
 [Install]
 WantedBy=timers.target
 EOF
-    chmod 644 "$unit" "$timer"
-    systemctl daemon-reload
-    systemctl enable --now reality-site-renew.timer
+    if (( watch_files )); then
+        rs_write_cert_unit "$watch" <<EOF || return 1
+# Managed by reality-site
+[Unit]
+Description=Watch the panel certificate for the REALITY local website
+
+[Path]
+PathChanged=$PANEL_CHAIN
+PathChanged=$PANEL_KEY
+Unit=reality-site-renew.service
+
+[Install]
+WantedBy=paths.target
+EOF
+    fi
+    systemctl daemon-reload || return 1
+    systemctl enable reality-site-renew.timer || return 1
+    systemctl restart reality-site-renew.timer || return 1
+    if (( watch_files )); then
+        systemctl enable reality-site-renew.path || return 1
+        systemctl restart reality-site-renew.path || return 1
+    fi
 }
 
 rs_enable_bbr() {

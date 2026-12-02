@@ -10,13 +10,10 @@ if [[ -n ${TEST_JQ_BIN:-} ]]; then
     jq() { "$TEST_JQ_BIN" "$@"; }
 fi
 command -v jq >/dev/null || { printf 'jq is required.\n' >&2; exit 1; }
-# shellcheck source=../reality-site.sh
-source "$PROJECT_DIR/reality-site.sh"
+# shellcheck source=../lib/manager.sh
+source "$PROJECT_DIR/lib/manager.sh"
 
 TEST_ROOT=$(mktemp -d /tmp/reality-site-system-test.XXXXXX)
-# Consumed by rs_prepare_directories in the sourced production modules.
-# shellcheck disable=SC2034
-APP_DIR=$TEST_ROOT/app
 DATA_DIR=$TEST_ROOT/data
 STATE_FILE=$DATA_DIR/state.json
 TMP_DIR=$TEST_ROOT/tmp
@@ -42,6 +39,7 @@ SC_AVAILABLE='reno cubic bbr'
 SC_FAIL=
 FAIL_SYSCTL_RENAME=0
 FAIL_SYSTEMCTL_DISABLE=0
+FAIL_SYSTEMCTL_COMMAND=
 SC_CC_FILE=$TEST_ROOT/runtime-cc
 SC_QDISC_FILE=$TEST_ROOT/runtime-qdisc
 
@@ -79,6 +77,7 @@ declare -f rs_configure_timer | grep -Fq RS_UNIT_DIR || die 'rs_configure_timer 
 # These mocks are installed globally before invoking any production function.
 systemctl() {
     printf '%s\n' "$*" >>"$SYSTEMCTL_LOG"
+    [[ $* != "$FAIL_SYSTEMCTL_COMMAND" ]] || return 1
     case ${1:-} in
         is-active) return 3 ;;
         disable) (( FAIL_SYSTEMCTL_DISABLE == 0 )) ;;
@@ -316,6 +315,132 @@ cmp "$RS_SYSCTL_FILE" "$TEST_ROOT/sysctl.expected"
 pass 'failed atomic replacement preserves the old sysctl file'
 FAIL_SYSCTL_RENAME=0
 
+# Build the unattended payload from a disposable checkout.
+test_cert_jobs() (
+    local SOURCE_DIR="$TEST_ROOT/disposable"
+    local unit="$RS_UNIT_DIR/reality-site-renew.service" timer="$RS_UNIT_DIR/reality-site-renew.timer"
+    local watch="$RS_UNIT_DIR/reality-site-renew.path" worker="$DATA_DIR/cert-worker.sh"
+    local job_log="$TEST_ROOT/renew-invocations"
+    mkdir -p "$SOURCE_DIR/lib"
+    cp -- "$PROJECT_DIR/lib/"{common,cert,cert-worker}.sh "$SOURCE_DIR/lib/"
+    printf '# foreign unit\n' > "$watch"
+    expect_fail 'refuse to replace an unrelated systemd path unit' rs_configure_timer
+    [[ ! -e $unit && ! -e $worker ]]
+    rm -- "$watch"
+    CERT_MODE=panel
+    PANEL_CHAIN="$TEST_ROOT/panel/fullchain.pem"
+    PANEL_KEY="$TEST_ROOT/panel/private.key"
+    rs_write_state ready
+    FAIL_SYSTEMCTL_COMMAND='show --property=FragmentPath --value reality-site-renew.path'
+    expect_fail 'unit ownership lookup failure blocks deployment' rs_configure_timer
+    [[ ! -e $worker && ! -e $unit ]]
+    FAIL_SYSTEMCTL_COMMAND=
+    rs_configure_timer
+    grep -Fxq "ExecStart=/bin/bash $worker" "$unit"
+    grep -Fxq "PathChanged=$PANEL_CHAIN" "$watch"
+    grep -Fxq "PathChanged=$PANEL_KEY" "$watch"
+    grep -Fxq 'OnCalendar=hourly' "$timer"
+    grep -Fxq 'restart reality-site-renew.path' "$SYSTEMCTL_LOG"
+    [[ $(stat -c '%u %a' "$worker") == '0 700' ]]
+    if command -v systemd-analyze >/dev/null; then
+        systemd-analyze verify --man=no "$unit" "$timer" "$watch"
+    fi
+    cp -- "$worker" "$TEST_ROOT/prior-worker"
+    printf 'if\n' >>"$SOURCE_DIR/lib/cert-worker.sh"
+    expect_fail 'a bad runtime update leaves the previous worker available' rs_configure_timer
+    cmp "$worker" "$TEST_ROOT/prior-worker"
+    rm -- "$SOURCE_DIR/lib/"{common,cert,cert-worker}.sh
+    # Run the deployed definitions with mocked issuance and the fixture lock,
+    # after the downloaded sources have disappeared.
+    # shellcheck source=/dev/null
+    source "$worker"
+    printf '# Managed by reality-site\n' >"$RS_UNIT_DIR/$SERVICE_NAME"
+    rs_cert_renew() { printf '%s %s %s\n' "$CERT_MODE" "$PANEL_CHAIN" "$PANEL_KEY" >>"$job_log"; }
+    rs_worker_run
+    grep -Fxq "panel $PANEL_CHAIN $PANEL_KEY" "$job_log"
+    ( rs_lock; expect_fail 'the worker respects the active manager lock' rs_worker_run )
+    touch "$DATA_DIR/.domain-change.pending"
+    expect_fail 'interrupted domain change blocks unattended updates' rs_worker_run
+    rm -- "$DATA_DIR/.domain-change.pending"
+    rs_write_state installing
+    rs_worker_run
+    [[ $(wc -l < "$job_log") == 1 ]]
+    cp -- "$PROJECT_DIR/lib/"{common,cert,cert-worker}.sh "$SOURCE_DIR/lib/"
+    PANEL_CHAIN="$TEST_ROOT/%n unquoted.pem"
+    rs_configure_timer
+    [[ ! -e $watch ]]
+    grep -Fxq 'OnCalendar=hourly' "$timer"
+    grep -Fxq 'disable --now reality-site-renew.path' "$SYSTEMCTL_LOG"
+    CERT_MODE=cloudflare
+    rs_write_state ready
+    rs_configure_timer
+    grep -Fxq 'OnCalendar=*-*-* 04:00:00' "$timer"
+    rs_worker_run
+    grep -Fq 'cloudflare ' "$job_log"
+    FAIL_SYSTEMCTL_COMMAND='restart reality-site-renew.timer'
+    expect_fail 'failure to activate certificate timer reaches the deployer' rs_configure_timer
+    FAIL_SYSTEMCTL_COMMAND=
+    CERT_MODE=manual
+    rs_write_state ready
+    rs_worker_run
+    [[ $(wc -l < "$job_log") == 2 ]]
+    rs_configure_timer
+    [[ ! -e $unit && ! -e $timer && ! -e $watch && ! -e $worker ]]
+)
+test_cert_jobs
+pass 'detached worker, panel file watches, periodic retries and mode transitions'
+
+(
+    panel_available=1
+    answer=''
+    rs_panel_cert_detect() { (( panel_available )); }
+    rs_prompt() {
+        case "$1" in
+            choice) printf -v choice '%s' "${answer:-$3}" ;;
+            ACME_EMAIL) ACME_EMAIL=owner@example.test ;;
+            *) die "Unexpected prompt: $1" ;;
+        esac
+    }
+    rs_choose_certificate
+    [[ $CERT_MODE == panel && -z $ACME_EMAIL ]]
+    panel_available=0
+    rs_choose_certificate
+    [[ $CERT_MODE == cloudflare && $ACME_EMAIL == owner@example.test ]]
+    answer=3
+    rs_choose_certificate
+    [[ $CERT_MODE == manual && -z $ACME_EMAIL ]]
+)
+pass 'wizard prefers a matching panel certificate, otherwise defaults to Cloudflare and offers manual import'
+
+(
+    CERT_MODE=cloudflare
+    rs_write_state ready
+    cp -- "$STATE_FILE" "$TEST_ROOT/before-panel.json"
+    rs_cert_paths
+    mkdir -p -- "$CERT_DIR/generation.old" "$CERT_DIR/generation.panel"
+    rs_cert_switch_link generation.old
+    rs_panel_cert_detect() { PANEL_CHAIN="$TEST_ROOT/panel.pem"; PANEL_KEY="$TEST_ROOT/panel.key"; }
+    rs_cert_renew() { rs_cert_switch_link generation.panel; }
+    rs_configure_timer() {
+        printf '%s %s\n' "$CERT_MODE" "$(readlink -- "$CERT_DIR/live")" >>"$TEST_ROOT/panel-jobs"
+        [[ $CERT_MODE == cloudflare ]]
+    }
+    systemctl() {
+        case "$*" in
+            "is-active --quiet $SERVICE_NAME") return 0 ;;
+            "reload $SERVICE_NAME") readlink -- "$CERT_DIR/live" >"$TEST_ROOT/reloaded-generation" ;;
+            *) die "Unexpected service command: $*" ;;
+        esac
+    }
+    expect_fail 'use-panel-cert reports failed background setup' rs_dispatch use-panel-cert
+    cmp "$STATE_FILE" "$TEST_ROOT/before-panel.json"
+    [[ $(readlink -- "$CERT_DIR/live") == generation.old ]]
+    [[ $(cat "$TEST_ROOT/reloaded-generation") == generation.old ]]
+    grep -Fxq 'panel generation.panel' "$TEST_ROOT/panel-jobs"
+    grep -Fq 'cloudflare ' "$TEST_ROOT/panel-jobs"
+)
+pass 'failed panel switch restores the previous state, certificate, active website and renewal mode'
+
 # Exercise main-command sequencing without performing cryptographic/network I/O.
 IMPORT_LOG=$TEST_ROOT/import.log
 printf 'fixture chain\n' >"$TEST_ROOT/chain.pem"
@@ -355,7 +480,7 @@ expect_fail 'manual-mode state failure prevents certificate publication' state_w
 if grep -Fq publish-sees-manual "$IMPORT_LOG"; then die 'Unexpected publication after state failure.'; fi
 pass 'state failure preserves the old mode and never reaches publication'
 
-# Repeat install upgrades program files but must not reconfigure the ready site.
+# Redeploy refreshes the small worker and hook without reconfiguring the site.
 repeat_ready_install() {
     rs_check_platform() { :; }
     rs_recover_policy() { :; }
@@ -372,18 +497,16 @@ repeat_ready_install() {
     chmod 0700 "$ACME_HOME/dnsapi/dns_realitysite.sh"
     cp "$ACME_HOME/cloudflare.credentials" "$TEST_ROOT/credentials-before-upgrade"
     cp "$STATE_FILE" "$TEST_ROOT/state-before-upgrade.json"
-    rs_install
+    rs_dispatch install
     cmp "$STATE_FILE" "$TEST_ROOT/state-before-upgrade.json"
-    cmp "$PROJECT_DIR/reality-site.sh" "$APP_DIR/reality-site.sh"
-    cmp "$PROJECT_DIR/lib/domain.sh" "$APP_DIR/lib/domain.sh"
-    [[ $(bash "$APP_DIR/reality-site.sh" version) == "$VERSION" ]]
-    bash "$APP_DIR/reality-site.sh" help | grep -Fq 'set-domain'
+    [[ -x "$DATA_DIR/cert-worker.sh" && ! -e "$DATA_DIR/reality-site.sh" ]]
+    grep -Fxq "ExecStart=/bin/bash $DATA_DIR/cert-worker.sh" "$RS_UNIT_DIR/reality-site-renew.service"
     cmp "$ACME_HOME/cloudflare.credentials" "$TEST_ROOT/credentials-before-upgrade"
     [[ $(jq -r --arg domain "$DOMAIN" '.zones[$domain]' "$ACME_HOME/cloudflare-zones.json") == 0123456789abcdef0123456789abcdef ]]
     grep -Fq '_rs_cf_select_zone()' "$ACME_HOME/dnsapi/dns_realitysite.sh"
     sh -n "$ACME_HOME/dnsapi/dns_realitysite.sh"
 }
 repeat_ready_install
-pass 'repeat installation upgrades program and legacy hook offline while preserving ready state and credentials'
+pass 'redeploy upgrades the worker and legacy hook offline while preserving ready state and credentials'
 
 printf '\n%d isolated system/common/main checks passed.\n' "$PASSED"

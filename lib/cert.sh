@@ -10,6 +10,158 @@ rs_cert_paths() {
     CERT_DIR="$DATA_DIR/certs"
 }
 
+# Read only the panel's two TLS settings. Keep logical paths in state so the
+# next sync follows a Certbot live link after rotation. Resolve and check every
+# directory/link on each use before passing concrete files to the publisher.
+rs_panel_cert_paths() {
+    python3 -I - "$DATA_DIR" "$@" <<'PY'
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import sys
+
+
+def clean_path(value):
+    if not isinstance(value, str) or not value.startswith("/") or any(
+        ord(char) < 32 or ord(char) == 127 for char in value
+    ):
+        raise ValueError("路径无效")
+    return value
+
+
+def trusted_file(value):
+    pending = clean_path(value).split("/")
+    current = Path("/")
+    links = 0
+    sticky_parent = False
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = current.parent
+            sticky_parent = bool(current.stat().st_mode & 0o022)
+            continue
+        candidate = current / part
+        metadata = candidate.lstat()
+        if metadata.st_uid != 0:
+            raise ValueError("文件或上级目录不属于 root")
+        if stat.S_ISLNK(metadata.st_mode):
+            links += 1
+            if links > 40:
+                raise ValueError("符号链接循环")
+            target = os.readlink(candidate)
+            if target.startswith("/"):
+                current = Path("/")
+                sticky_parent = False
+            pending = target.split("/") + pending
+            continue
+        writable = bool(metadata.st_mode & 0o022)
+        if pending:
+            if not stat.S_ISDIR(metadata.st_mode) or (writable and not metadata.st_mode & stat.S_ISVTX):
+                raise ValueError("上级目录可被其他用户修改")
+            sticky_parent = writable
+        elif (not stat.S_ISREG(metadata.st_mode) or writable or sticky_parent
+              or metadata.st_nlink != 1):
+            raise ValueError("来源必须是受 root 控制的普通文件")
+        current = candidate
+    if not current.is_file():
+        raise ValueError("来源文件无效")
+    return clean_path(str(current))
+
+
+def database_path(override, pid):
+    if override:
+        return override
+    settings = os.environ
+    if pid.isdigit() and int(pid) > 0:
+        values = Path("/proc", pid, "environ").read_bytes().split(b"\0")
+        settings = dict(os.fsdecode(value).split("=", 1) for value in values
+                        if value.startswith((b"XUI_DB_FOLDER=", b"XUI_DB_TYPE=")))
+    if settings.get("XUI_DB_TYPE", "").lower() not in ("", "sqlite"):
+        raise ValueError("面板未使用本机 SQLite 数据库")
+    folder = Path(settings.get("XUI_DB_FOLDER") or "/etc/x-ui")
+    if not folder.is_absolute() and pid.isdigit() and int(pid) > 0:
+        folder = Path(os.readlink("/proc/" + pid + "/cwd")) / folder
+    return str(folder / "x-ui.db")
+
+
+try:
+    data_dir = Path(sys.argv[1]).resolve()
+    operation = sys.argv[2]
+    if operation == "discover":
+        db = trusted_file(database_path(*sys.argv[3:]))
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = db + suffix
+            if os.path.lexists(sidecar) and trusted_file(sidecar) != sidecar:
+                raise ValueError("数据库辅助文件不是普通文件")
+        with sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True, timeout=2) as conn:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            rows = conn.execute("SELECT key, value FROM settings WHERE key IN ('webCertFile', 'webKeyFile')").fetchall()
+        settings = dict(rows)
+        if len(rows) != 2 or set(settings) != {"webCertFile", "webKeyFile"}:
+            raise ValueError("未找到唯一的面板证书链和私钥设置")
+        paths = [clean_path(settings[name]) for name in ("webCertFile", "webKeyFile")]
+    else:
+        paths = sys.argv[3:]
+    resolved = [trusted_file(path) for path in paths]
+    if resolved[0] == resolved[1]:
+        raise ValueError("证书链和私钥使用了同一个文件")
+    owned = (data_dir / "certs", data_dir / "acme")
+    if any(Path(path).is_relative_to(directory) for path in paths + resolved for directory in owned):
+        raise ValueError("面板正在使用本站管理的证书，请保留当前续期方式")
+    if operation == "discover":
+        print(*paths, sep="\n")
+    print(*resolved, sep="\n")
+except (OSError, ValueError, sqlite3.Error) as error:
+    print("面板证书来源不可用：" + str(error), file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+rs_panel_cert_detect() {
+    local paths pid=''
+    local -a fields
+    PANEL_CHAIN='' PANEL_KEY=''
+    if [[ -z ${1:-} ]]; then
+        pid=$(systemctl show --property=MainPID --value x-ui.service 2>/dev/null) || pid=''
+    fi
+    paths=$(rs_panel_cert_paths discover "${1:-}" "$pid") || return 1
+    mapfile -t fields <<< "$paths"
+    [[ ${#fields[@]} == 4 ]] || return 1
+    CERT_MODE=panel rs_cert_validate "${fields[2]}" "${fields[3]}" || return 1
+    PANEL_CHAIN=${fields[0]} PANEL_KEY=${fields[1]}
+}
+
+rs_panel_cert_publish() {
+    local resolved
+    local -a paths
+    resolved=$(rs_panel_cert_paths resolve "${PANEL_CHAIN:-}" "${PANEL_KEY:-}") || return 1
+    mapfile -t paths <<< "$resolved"
+    rs_cert_publish "${paths[0]}" "${paths[1]}"
+}
+
+# OpenSSL's -verify_hostname falls back to the legacy CN when no DNS SAN
+# exists. Read the typed SAN entries so commas in a URI/SAN cannot look like
+# another DNS name in OpenSSL's human-readable output.
+rs_panel_cert_covers() {
+    python3 -I - "$1" "$DOMAIN" <<'PY'
+import ssl
+import sys
+
+try:
+    names = ssl._ssl._test_decode_cert(sys.argv[1]).get("subjectAltName", ())
+    hostname = sys.argv[2].lower()
+    wildcard = "*." + hostname.split(".", 1)[1]
+    matches = any(kind == "DNS" and name.lower() in (hostname, wildcard)
+                  for kind, name in names)
+except (OSError, ValueError, IndexError):
+    matches = False
+sys.exit(0 if matches else 1)
+PY
+}
+
 rs_cert_private_dir() {
     local dir=$1 owner mode
     if [[ -e "$dir" || -L "$dir" ]]; then
@@ -30,6 +182,10 @@ rs_cert_validate() {
     [[ -s "$fullchain" && -f "$fullchain" && ! -L "$fullchain" ]] || { warn '证书链文件不存在、为空或是软链接。'; return 1; }
     [[ -s "$key" && -f "$key" && ! -L "$key" ]] || { warn '私钥文件不存在、为空或是软链接。'; return 1; }
     openssl x509 -in "$fullchain" -out "$leaf" 2>/dev/null || { warn '无法读取 PEM 证书。'; return 1; }
+    if [[ ${CERT_MODE:-} == panel ]] && ! rs_panel_cert_covers "$leaf"; then
+        warn "面板证书的 DNS SAN 未覆盖域名：$DOMAIN。"
+        return 1
+    fi
     openssl x509 -in "$leaf" -checkend 86400 -noout >/dev/null 2>&1 || { warn '证书已过期或剩余有效期不足 24 小时。'; return 1; }
     openssl pkey -in "$key" -passin pass: -check -noout >/dev/null 2>&1 || { warn '私钥无效或已加密；Nginx 需要无需交互口令的私钥。'; return 1; }
     cert_pub=$(openssl x509 -in "$leaf" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum) || return 1
@@ -49,10 +205,12 @@ rs_cert_switch_link() {
 }
 
 rs_cert_publish() {
-    local source_chain=$1 source_key=$2 generation old='' failed=0 active=0
+    local source_chain=$1 source_key=$2 generation old='' failed=0 active=0 changed=1 pending
     rs_require_root
     rs_cert_paths
     rs_cert_private_dir "$CERT_DIR"
+    pending="$CERT_DIR/.reload-pending"
+    if [[ -e "$pending" || -L "$pending" ]]; then rs_secure_file "$pending"; fi
     rs_secure_file "$source_chain"
     rs_secure_file "$source_key"
     if [[ -e "$DATA_DIR/nginx.conf" || -L "$DATA_DIR/nginx.conf" ]]; then
@@ -78,10 +236,17 @@ rs_cert_publish() {
         && cmp -s -- "$generation/key.pem" "$CERT_DIR/$old/key.pem"; then
         rm -f -- "$generation/fullchain.pem" "$generation/key.pem"
         rmdir -- "$generation"
-        info '证书未发生变化，无需重新加载网站。'
-        return 0
+        if [[ ! -f "$pending" ]]; then
+            info '证书未发生变化，无需重新加载网站。'
+            return 0
+        fi
+        changed=0
+    else
+        # A process kill between the link swap and nginx reload must leave
+        # enough information for the next sync to finish applying this pair.
+        (umask 077; : > "$pending") || die '无法记录待重载的证书。'
+        rs_cert_switch_link "${generation##*/}" || die '无法切换证书代次。'
     fi
-    rs_cert_switch_link "${generation##*/}" || die '无法切换证书代次。'
     if [[ -e "$DATA_DIR/nginx.conf" || -L "$DATA_DIR/nginx.conf" ]]; then
         systemctl is-active --quiet "$SERVICE_NAME" && active=1
         "$NGINX_BIN" -t -c "$DATA_DIR/nginx.conf" -p "$DATA_DIR/nginx/" || failed=1
@@ -89,6 +254,7 @@ rs_cert_publish() {
             systemctl reload "$SERVICE_NAME" || failed=1
         fi
         if (( failed == 1 )); then
+            if (( changed == 0 )); then die '上次证书更新的重载仍未成功，已保留重试标记。'; fi
             if [[ -n "$old" ]]; then
                 rs_cert_switch_link "$old" || die '证书应用失败，恢复旧证书链接也失败，请检查服务。'
                 if (( active == 1 )); then
@@ -99,11 +265,18 @@ rs_cert_publish() {
                     fi
                 fi
             else
-                rm -f -- "$CERT_DIR/live"
+                rm -f -- "$CERT_DIR/live" || die '未能恢复此前的证书链接状态，请检查网站服务。'
             fi
+            rm -f -- "$generation/fullchain.pem" "$generation/key.pem"
+            rmdir -- "$generation"
             die '新证书未能应用，已恢复此前的证书状态。'
         fi
+        if (( active == 0 )); then
+            info '证书已就绪，待网站服务运行后完成重载。'
+            return 0
+        fi
     fi
+    rm -f -- "$pending" || die '证书已应用，未能清理待重载标记。'
     info "证书已发布：$DOMAIN（旧代次保留以供恢复）。"
 }
 
@@ -335,7 +508,8 @@ rs_cert_prepare_domain() (
     umask 077
     [[ $# == 2 || $# == 4 ]] || die '准备域名证书需要两个输出路径，可另附证书链和私钥路径。'
     local output_chain=$1 output_key=$2 chain='' key='' result=0 path parent mode
-    local canonical_chain canonical_key
+    local canonical_chain canonical_key resolved
+    local -a panel_paths
     rs_require_root || exit 1
     rs_valid_domain "$DOMAIN" || die '新域名无效，无法准备证书。'
     rs_cert_paths || exit 1
@@ -352,6 +526,13 @@ rs_cert_prepare_domain() (
     done
 
     case "$CERT_MODE" in
+        panel)
+            [[ $# == 2 ]] || die '跟随面板证书时无需提供证书路径。'
+            resolved=$(rs_panel_cert_paths resolve "${PANEL_CHAIN:-}" "${PANEL_KEY:-}") || exit 1
+            mapfile -t panel_paths <<< "$resolved"
+            chain=${panel_paths[0]}
+            key=${panel_paths[1]}
+            ;;
         manual)
             [[ $# == 4 && "$3" == /* && "$4" == /* ]] || die '手动证书模式必须提供证书链和私钥的两个绝对路径。'
             chain=$3
@@ -387,7 +568,7 @@ rs_cert_prepare_domain() (
             chain="$path/fullchain.cer"
             key="$path/${DOMAIN}.key"
             ;;
-        *) die '证书模式必须为 cloudflare 或 manual。' ;;
+        *) die '无法识别证书来源。' ;;
     esac
 
     rs_secure_file "$chain" || exit 1
@@ -405,6 +586,7 @@ rs_cert_setup() {
     rs_require_root
     rs_cert_paths
     case "$CERT_MODE" in
+        panel) rs_panel_cert_publish ;;
         manual)
             IFS= read -r -p '完整证书链 fullchain.pem 的绝对路径：' chain </dev/tty || die '未读取证书路径。'
             IFS= read -r -p '私钥的绝对路径：' key </dev/tty || die '未读取私钥路径。'
@@ -423,7 +605,7 @@ rs_cert_setup() {
             [[ "$result" == 0 || "$result" == 2 ]] || die "ACME 签发失败（退出码 $result）。"
             rs_cert_publish "$ACME_HOME/${DOMAIN}_ecc/fullchain.cer" "$ACME_HOME/${DOMAIN}_ecc/${DOMAIN}.key"
             ;;
-        *) die '证书模式必须为 cloudflare 或 manual。' ;;
+        *) die '无法识别证书来源。' ;;
     esac
 }
 
@@ -431,7 +613,12 @@ rs_cert_renew() {
     local result=0
     rs_require_root
     rs_cert_paths
-    [[ "$CERT_MODE" == cloudflare ]] || { info '手动证书不自动续期；请使用 import-cert 导入新证书。'; return 0; }
+    case "$CERT_MODE" in
+        panel) rs_panel_cert_publish; return $? ;;
+        manual) info '手动证书请从菜单重新导入。'; return 0 ;;
+        cloudflare) ;;
+        *) die '无法识别证书来源。' ;;
+    esac
     rs_cert_private_dir "$ACME_HOME"
     rs_secure_file "$ACME_HOME/acme.sh"
     rs_secure_file "$ACME_HOME/cloudflare.credentials"
